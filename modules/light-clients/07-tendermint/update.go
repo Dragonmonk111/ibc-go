@@ -108,6 +108,13 @@ func (cs *ClientState) verifyHeader(
 	// - assert header timestamp is not past the trusting period
 	// - assert header timestamp is past latest stored consensus state timestamp
 	// - assert that a TrustLevel proportion of TrustedValidators signed new Commit
+	//
+	// Project Aegis (ADR-009): the 07-tendermint client does not impose a hardcoded
+	// MaxHeaderSize/MaxCommitSize. The effective header-size bound is the
+	// counterparty chain's CometBFT consensus block-size limit, raised in the Aegis
+	// CometBFT fork to accommodate hybrid Ed25519+ML-DSA-44 validator sets and
+	// commits (~2 MB conservative ceiling). The replace directive in go.mod wires
+	// that fork, so this Verify call transparently accepts hybrid signatures.
 	err = light.Verify(
 		&signedHeader,
 		tmTrustedValidators, tmSignedHeader, tmValidatorSet,
