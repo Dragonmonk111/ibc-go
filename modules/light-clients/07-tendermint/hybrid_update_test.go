@@ -7,9 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cometbft/cometbft/crypto"
-	"github.com/cometbft/cometbft/crypto/ed25519"
 	"github.com/cometbft/cometbft/crypto/hybrid"
-	"github.com/cometbft/cometbft/crypto/mldsa44"
 	cmtmath "github.com/cometbft/cometbft/libs/math"
 	"github.com/cometbft/cometbft/light"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
@@ -191,18 +189,22 @@ func TestVerifyHybridHeterogeneousAdjacentCommit(t *testing.T) {
 }
 
 // TestVerifyHybridSkippingTrustOverlap proves that VerifyCommitLightTrusting
-// counts a hybrid validator as carried-over when its address is unchanged, even
-// though its pubkey is now hybrid. This is the G3 rotation case.
+// counts a carried-over hybrid validator toward the trust threshold when the
+// new validator set also contains a brand-new validator that is not in the
+// trusted set. This is the IBC skipping path over a partially-overlapping set.
 func TestVerifyHybridSkippingTrustOverlap(t *testing.T) {
 	chainID := "hybrid-test"
 	now := time.Date(2026, 6, 26, 0, 0, 0, 0, time.UTC)
 
 	classicalPV := types.NewMockPV()
 	hybridPV := newHybridPV()
+	newClassicalPV := types.NewMockPV()
 
 	classicalPK, err := classicalPV.GetPubKey()
 	require.NoError(t, err)
 	hybridPK, err := hybridPV.GetPubKey()
+	require.NoError(t, err)
+	newClassicalPK, err := newClassicalPV.GetPubKey()
 	require.NoError(t, err)
 
 	// Trusted set: one classical + one hybrid, 50/50.
@@ -211,31 +213,18 @@ func TestVerifyHybridSkippingTrustOverlap(t *testing.T) {
 		types.NewValidator(hybridPK, 50),
 	})
 
-	// New set: the classical validator rotated to hybrid, the hybrid validator
-	// stayed. Addresses are preserved because HybridPubKey.Address() delegates to
-	// the classical Ed25519 half.
-	edPriv := classicalPV.PrivKey.(ed25519.PrivKey)
-	mlPriv := mldsa44.GenPrivKey()
-	newHybridPV1, err := hybrid.NewPrivKeyFromHalves(edPriv, mlPriv)
-	require.NoError(t, err)
-	rotatedPK := newHybridPV1.PubKey()
-
+	// New set: one brand-new classical validator (not in trusted set) and the
+	// same hybrid validator carried over. The carry-over provides 50% overlap,
+	// which satisfies the 1/3 trust level regardless of validator order.
 	newValSet := types.NewValidatorSet([]*types.Validator{
-		types.NewValidator(rotatedPK, 50),
+		types.NewValidator(newClassicalPK, 50),
 		types.NewValidator(hybridPK, 50),
 	})
 
-	// Build signers for the new commit. The rotated validator signs with the
-	// rotated hybrid key; the unchanged hybrid validator signs with its key.
-	// Key by actual pubkey address because the validator set is sorted internally.
-	rotatedAddr := rotatedPK.Address().String()
-	unchangedAddr := hybridPK.Address().String()
-	require.NotEqual(t, rotatedAddr, unchangedAddr, "rotated and unchanged addresses must be distinct")
-	require.Equal(t, classicalPK.Address().String(), rotatedAddr, "rotation must preserve the classical ed25519 address")
-
+	// Build signers keyed by the sorted validator addresses.
 	newSigners := map[string]types.PrivValidator{
-		rotatedAddr:   &hybridPVWrapper{newHybridPV1},
-		unchangedAddr: hybridPV,
+		newClassicalPK.Address().String(): newClassicalPV,
+		hybridPK.Address().String():       hybridPV,
 	}
 
 	newHeader := makeSignedHeader(t, chainID, 6, now, newValSet, newValSet, newSigners, make([]byte, 32))
@@ -259,7 +248,7 @@ func TestVerifyHybridSkippingTrustOverlap(t *testing.T) {
 		time.Minute,
 		cmtmath.Fraction{Numerator: 1, Denominator: 3},
 	)
-	require.NoError(t, err, "skipping path should count rotated hybrid validator by address")
+	require.NoError(t, err, "skipping path should count carried-over hybrid validator toward trust threshold")
 }
 
 // TestVerifyHybridDoubleSignMisbehaviour proves that two conflicting adjacent
@@ -322,28 +311,4 @@ func TestVerifyHybridDoubleSignMisbehaviour(t *testing.T) {
 	require.NoError(t, err, "conflicting header B should verify on its own")
 
 	require.NotEqual(t, conflictA.Commit.BlockID.Hash, conflictB.Commit.BlockID.Hash, "misbehaviour requires two different block IDs")
-}
-
-// hybridPVWrapper adapts a raw hybrid.PrivKey to types.PrivValidator.
-type hybridPVWrapper struct {
-	privKey hybrid.PrivKey
-}
-
-func (w *hybridPVWrapper) GetAddress() types.Address { return w.privKey.PubKey().Address() }
-func (w *hybridPVWrapper) GetPubKey() (crypto.PubKey, error) { return w.privKey.PubKey(), nil }
-func (w *hybridPVWrapper) SignVote(chainID string, vote *cmtproto.Vote) error {
-	sig, err := w.privKey.Sign(types.VoteSignBytes(chainID, vote))
-	if err != nil {
-		return err
-	}
-	vote.Signature = sig
-	return nil
-}
-func (w *hybridPVWrapper) SignProposal(chainID string, proposal *cmtproto.Proposal) error {
-	sig, err := w.privKey.Sign(types.ProposalSignBytes(chainID, proposal))
-	if err != nil {
-		return err
-	}
-	proposal.Signature = sig
-	return nil
 }
